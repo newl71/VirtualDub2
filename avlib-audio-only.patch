@@ -1,3 +1,420 @@
+diff --git a/src/AudioSource2.cpp b/src/AudioSource2.cpp
+index 9809fa0..96da96b 100644
+--- a/src/AudioSource2.cpp
++++ b/src/AudioSource2.cpp
+@@ -20,6 +20,7 @@ VDFFAudioSource::VDFFAudioSource(const VDXInputDriverContext& context)
+ 
+ VDFFAudioSource::~VDFFAudioSource()
+ {
++	direct_close();
+ 	if (m_pFrame) {
+ 		av_frame_free(&m_pFrame);
+ 	}
+@@ -52,6 +53,12 @@ void* VDXAPIENTRY VDFFAudioSource::AsInterface(uint32 iid)
+ 	if (iid == IVDXAudioSource::kIID) {
+ 		return static_cast<IVDXAudioSource*>(this);
+ 	}
++	if (iid == IVDXStreamSourceV3::kIID) {
++		return static_cast<IVDXStreamSourceV3*>(this);
++	}
++	if (iid == IVDXStreamSourceV5::kIID) {
++		return static_cast<IVDXStreamSourceV5*>(this);
++	}
+ 
+ 	return vdxunknown<IVDXStreamSource>::AsInterface(iid);
+ }
+@@ -225,6 +232,11 @@ AVFormatContext* VDFFAudioSource::OpenAudioFile(std::wstring_view path, int stre
+ 
+ void VDFFAudioSource::SetTargetFormat(const VDXWAVEFORMATEX* target)
+ {
++	if (m_direct) {
++		// compressed packets are passed as is, nothing to convert
++		return;
++	}
++
+ 	const uint64_t in_layout = GetChannelLayout(m_pCodecCtx);
+ 
+ 	uint64_t layout = in_layout;
+@@ -406,6 +418,10 @@ int64_t VDFFAudioSource::frame_to_pts(int64_t frame, AVStream* video)
+ 
+ bool VDFFAudioSource::Read(int64_t start, uint32_t count, void* lpBuffer, uint32_t cbBuffer, uint32_t* lBytesRead, uint32_t* lSamplesRead)
+ {
++	if (m_direct) {
++		return ReadDirect(start, count, lpBuffer, cbBuffer, lBytesRead, lSamplesRead);
++	}
++
+ 	if (start >= sample_count) {
+ 		if (m_pSource->next_segment) {
+ 			VDFFAudioSource* a1 = m_pSource->next_segment->audio_source;
+@@ -913,3 +929,308 @@ int VDFFAudioSource::BufferPage::alloc(int s0, uint32_t count, int& changed)
+ 
+ 	return n;
+ }
++
++// ---------------------------------------------------------------------------
++// Direct stream copy of compressed audio (AAC, MP3, AC3).
++// In this mode one "sample" of the stream is one compressed packet.
++
++void VDFFAudioSource::direct_close()
++{
++	if (m_dpending) {
++		av_packet_free(&m_dpending);
++	}
++	if (m_dctx) {
++		avformat_close_input(&m_dctx);
++	}
++}
++
++void VDXAPIENTRY VDFFAudioSource::ApplyStreamMode(uint32 flags)
++{
++	const bool want_direct = (flags & kStreamModeDirectCopy) != 0 && (flags & kStreamModeUncompress) == 0;
++
++	if (want_direct) {
++		if (!probe_direct()) {
++			return;
++		}
++		if (!m_direct) {
++			m_direct = true;
++			m_dnext = -1; // unknown position, the next read has to seek
++			if (m_dpending) {
++				av_packet_free(&m_dpending);
++			}
++		}
++	}
++	else {
++		m_direct = false;
++	}
++}
++
++bool VDXAPIENTRY VDFFAudioSource::QueryStreamMode(uint32 flags)
++{
++	if (flags == kStreamModeDirectCopy) {
++		return probe_direct();
++	}
++
++	return true;
++}
++
++bool VDFFAudioSource::probe_direct()
++{
++	if (m_direct_probed) {
++		return m_direct_ok;
++	}
++	m_direct_probed = true;
++	m_direct_ok = false;
++
++	if (!m_pSource || m_pSource->next_segment || m_pSource->head_segment) {
++		return false; // appended files are not supported
++	}
++
++	const AVCodecParameters* par = m_pStream->codecpar;
++
++	int base_samples = 0; // samples in one packet
++	switch (par->codec_id) {
++	case AV_CODEC_ID_AAC:
++		if (par->extradata_size < 2) {
++			return false; // no AudioSpecificConfig, e.g. ADTS stream
++		}
++		base_samples = 1024;
++		break;
++	case AV_CODEC_ID_MP3:
++		base_samples = par->sample_rate < 32000 ? 576 : 1152;
++		break;
++	case AV_CODEC_ID_AC3:
++		base_samples = 1536;
++		break;
++	default:
++		return false;
++	}
++
++	const int channels = par->ch_layout.nb_channels;
++	if (channels <= 0 || channels > 8 || par->sample_rate <= 0) {
++		return false;
++	}
++
++	m_dctx = OpenAudioFile(m_pSource->m_path, m_streamIndex);
++	if (!m_dctx) {
++		return false;
++	}
++
++	// measure packet duration on the first packets
++	const AVRational tb = m_dctx->streams[m_streamIndex]->time_base;
++	int64_t pts_first = AV_NOPTS_VALUE;
++	int64_t pts_last = AV_NOPTS_VALUE;
++	int n = 0;
++	{
++		std::unique_ptr<AVPacket, std::function<void(AVPacket*)>> pkt{ av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); } };
++		while (n < 16) {
++			if (av_read_frame(m_dctx, pkt.get()) < 0) {
++				break;
++			}
++			if (pkt->stream_index == m_streamIndex) {
++				const int64_t t = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
++				if (t != AV_NOPTS_VALUE) {
++					if (pts_first == AV_NOPTS_VALUE) {
++						pts_first = t;
++					}
++					pts_last = t;
++					n++;
++				}
++			}
++			av_packet_unref(pkt.get());
++		}
++	}
++
++	if (n < 2 || pts_first == AV_NOPTS_VALUE || pts_last <= pts_first) {
++		direct_close();
++		return false;
++	}
++
++	const double avg = double(pts_last - pts_first) * av_q2d(tb) / double(n - 1);
++	const double ratio = avg * par->sample_rate / base_samples;
++	int mult = 0;
++	if (ratio > 0.9 && ratio < 1.1) {
++		mult = 1;
++	}
++	else if (ratio > 1.8 && ratio < 2.2) {
++		mult = 2;
++	}
++	if (!mult) {
++		direct_close();
++		return false; // packets do not have a constant duration
++	}
++
++	m_dframe_samples = base_samples * mult;
++	m_dfirst_pts = pts_first;
++	m_dcount = (sample_count + m_dframe_samples - 1) / m_dframe_samples + 1;
++
++	int rn = 0, rd = 0;
++	av_reduce(&rn, &rd, par->sample_rate, m_dframe_samples, INT_MAX);
++	m_directInfo.mSampleRate.mNumerator = rn;
++	m_directInfo.mSampleRate.mDenominator = rd;
++	m_directInfo.mSampleCount = m_dcount;
++	m_directInfo.mPixelAspectRatio.mNumerator = 0;
++	m_directInfo.mPixelAspectRatio.mDenominator = 0;
++
++	build_direct_format(m_dframe_samples);
++
++	m_dnext = -1;
++	m_direct_ok = true;
++	return true;
++}
++
++void VDFFAudioSource::build_direct_format(int frame_samples)
++{
++	const AVCodecParameters* par = m_pStream->codecpar;
++	const int channels = par->ch_layout.nb_channels;
++
++	WORD tag = 0;
++	WORD block_align = 0;
++	std::vector<uint8_t> extra;
++
++	switch (par->codec_id) {
++	case AV_CODEC_ID_AAC:
++		tag = 0x00FF; // WAVE_FORMAT_AAC
++		block_align = (WORD)std::min(768 * channels, 6144); // upper bound of the packet size, see AudioEnc.cpp
++		extra.assign(par->extradata, par->extradata + par->extradata_size);
++		break;
++	case AV_CODEC_ID_AC3:
++		tag = 0x2000; // WAVE_FORMAT_DVM
++		block_align = 3840;
++		break;
++	case AV_CODEC_ID_MP3: {
++		tag = WAVE_FORMAT_MPEGLAYER3;
++		block_align = 1441;
++		MPEGLAYER3WAVEFORMAT mp3 = {};
++		mp3.wID = MPEGLAYER3_ID_MPEG;
++		mp3.fdwFlags = MPEGLAYER3_FLAG_PADDING_OFF;
++		mp3.nBlockSize = block_align;
++		mp3.nFramesPerBlock = 1;
++		mp3.nCodecDelay = 0;
++		const uint8_t* p = (const uint8_t*)&mp3 + sizeof(WAVEFORMATEX);
++		extra.assign(p, p + (sizeof(MPEGLAYER3WAVEFORMAT) - sizeof(WAVEFORMATEX)));
++		break;
++	}
++	default:
++		break;
++	}
++
++	m_directFormat.assign(sizeof(WAVEFORMATEX) + extra.size(), 0);
++	WAVEFORMATEX* wf = (WAVEFORMATEX*)m_directFormat.data();
++	wf->wFormatTag      = tag;
++	wf->nChannels       = (WORD)channels;
++	wf->nSamplesPerSec  = par->sample_rate;
++	wf->nAvgBytesPerSec = par->bit_rate > 0 ? (DWORD)(par->bit_rate / 8) : 16000;
++	wf->nBlockAlign     = block_align;
++	wf->wBitsPerSample  = 0;
++	wf->cbSize          = (WORD)extra.size();
++	if (!extra.empty()) {
++		memcpy(m_directFormat.data() + sizeof(WAVEFORMATEX), extra.data(), extra.size());
++	}
++}
++
++bool VDFFAudioSource::direct_seek(int64_t index)
++{
++	if (m_dpending) {
++		av_packet_free(&m_dpending);
++	}
++
++	const AVRational tb = m_dctx->streams[m_streamIndex]->time_base;
++	const AVRational sr = { 1, m_pStream->codecpar->sample_rate };
++	const int64_t target = m_dfirst_pts + av_rescale_q(index * m_dframe_samples, sr, tb);
++	const int64_t tolerance = av_rescale_q(m_dframe_samples / 2, sr, tb);
++
++	int ret = seek_frame(m_dctx, m_streamIndex, index == 0 ? AV_SEEK_START : target, AVSEEK_FLAG_BACKWARD);
++	if (ret < 0) {
++		return false;
++	}
++
++	for (;;) {
++		AVPacket* p = av_packet_alloc();
++		ret = av_read_frame(m_dctx, p);
++		if (ret < 0) {
++			av_packet_free(&p);
++			break; // end of stream
++		}
++		if (p->stream_index != m_streamIndex) {
++			av_packet_free(&p);
++			continue;
++		}
++		const int64_t t = p->pts != AV_NOPTS_VALUE ? p->pts : p->dts;
++		if (index == 0 || t == AV_NOPTS_VALUE || t + tolerance >= target) {
++			m_dpending = p;
++			break;
++		}
++		av_packet_free(&p);
++	}
++
++	m_dnext = index;
++	return true;
++}
++
++bool VDFFAudioSource::ReadDirect(int64_t start, uint32_t count, void* lpBuffer, uint32_t cbBuffer, uint32_t* lBytesRead, uint32_t* lSamplesRead)
++{
++	*lBytesRead = 0;
++	*lSamplesRead = 0;
++
++	if (!m_dctx || start < 0 || start >= m_dcount || count == 0) {
++		return true; // nothing to read
++	}
++
++	if (start != m_dnext) {
++		if (!direct_seek(start)) {
++			return true;
++		}
++	}
++
++	uint8_t* dst = (uint8_t*)lpBuffer;
++	uint32_t used = 0;
++	uint32_t n = 0;
++
++	while (n < count) {
++		if (!m_dpending) {
++			AVPacket* p = av_packet_alloc();
++			for (;;) {
++				if (av_read_frame(m_dctx, p) < 0) {
++					av_packet_free(&p);
++					break;
++				}
++				if (p->stream_index == m_streamIndex) {
++					break;
++				}
++				av_packet_unref(p);
++			}
++			if (!p) {
++				break; // end of stream
++			}
++			m_dpending = p;
++		}
++
++		const uint32_t size = (uint32_t)m_dpending->size;
++
++		if (!lpBuffer) {
++			// size query
++			*lBytesRead = size;
++			*lSamplesRead = 1;
++			return true;
++		}
++
++		if (used + size > cbBuffer) {
++			if (n == 0) {
++				*lBytesRead = size;
++				return false; // buffer too small
++			}
++			break;
++		}
++
++		memcpy(dst + used, m_dpending->data, size);
++		used += size;
++		n++;
++		m_dnext++;
++		av_packet_free(&m_dpending);
++	}
++
++	*lBytesRead = used;
++	*lSamplesRead = n;
++	return true;
++}
+diff --git a/src/AudioSource2.h b/src/AudioSource2.h
+index 4805503..92bc359 100644
+--- a/src/AudioSource2.h
++++ b/src/AudioSource2.h
+@@ -24,7 +24,7 @@ extern "C"
+ 
+ class VDFFInputFile;
+ 
+-class VDFFAudioSource : public vdxunknown<IVDXStreamSource>, public IVDXAudioSource
++class VDFFAudioSource : public vdxunknown<IVDXStreamSource>, public IVDXAudioSource, public IVDXStreamSourceV3, public IVDXStreamSourceV5
+ {
+ public:
+ 	VDFFAudioSource(const VDXInputDriverContext& context);
+@@ -34,11 +34,19 @@ public:
+ 	int VDXAPIENTRY Release() override;
+ 	void* VDXAPIENTRY AsInterface(uint32 iid) override;
+ 
+-	void VDXAPIENTRY GetStreamSourceInfo(VDXStreamSourceInfo& srcInfo) override { srcInfo = m_streamInfo; }
++	void VDXAPIENTRY GetStreamSourceInfo(VDXStreamSourceInfo& srcInfo) override { srcInfo = m_direct ? m_directInfo : m_streamInfo; }
++	void VDXAPIENTRY GetStreamSourceInfoV3(VDXStreamSourceInfoV3& srcInfo) override
++	{
++		srcInfo.mInfo = m_direct ? m_directInfo : m_streamInfo;
++		srcInfo.mFlags = m_direct ? VDXStreamSourceInfoV3::kFlagVariableSizeSamples : 0;
++		srcInfo.mfccHandler = 0;
++	}
++	void VDXAPIENTRY ApplyStreamMode(uint32 flags) override;
++	bool VDXAPIENTRY QueryStreamMode(uint32 flags) override;
+ 	bool VDXAPIENTRY Read(int64_t lStart, uint32_t lCount, void* lpBuffer, uint32_t cbBuffer, uint32_t* lBytesRead, uint32_t* lSamplesRead) override;
+ 
+-	const void* VDXAPIENTRY GetDirectFormat() override { return &mRawFormat; }
+-	int  VDXAPIENTRY GetDirectFormatLen() override { return sizeof(WAVEFORMATEXTENSIBLE); }
++	const void* VDXAPIENTRY GetDirectFormat() override { return m_direct ? (const void*)m_directFormat.data() : (const void*)&mRawFormat; }
++	int  VDXAPIENTRY GetDirectFormatLen() override { return m_direct ? (int)m_directFormat.size() : (int)sizeof(WAVEFORMATEXTENSIBLE); }
+ 	void VDXAPIENTRY SetTargetFormat(const VDXWAVEFORMATEX* format) override;
+ 
+ 	ErrorMode VDXAPIENTRY GetDecodeErrorMode() override { return IVDXStreamSource::kErrorModeReportAll; }
+@@ -118,5 +126,23 @@ private:
+ 	void alloc_page(int i);
+ 	void reset_cache();
+ 	int reset_swr();
++
++	// direct stream copy of compressed audio (AAC, MP3, AC3): one "sample" = one packet
++	bool m_direct = false;           // direct copy mode is active
++	bool m_direct_probed = false;
++	bool m_direct_ok = false;        // direct copy is supported for this stream
++	VDXStreamSourceInfo m_directInfo = {};
++	std::vector<uint8_t> m_directFormat;
++	AVFormatContext* m_dctx = nullptr;
++	AVPacket* m_dpending = nullptr;  // packet read ahead but not delivered yet
++	int64_t m_dnext = 0;             // index of the next packet to deliver
++	int64_t m_dcount = 0;            // number of packets
++	int64_t m_dfirst_pts = 0;
++	int m_dframe_samples = 0;        // samples per packet
++	bool probe_direct();
++	void build_direct_format(int frame_samples);
++	bool direct_seek(int64_t index);
++	bool ReadDirect(int64_t start, uint32_t count, void* lpBuffer, uint32_t cbBuffer, uint32_t* lBytesRead, uint32_t* lSamplesRead);
++	void direct_close();
+ 	int64_t frame_to_pts(int64_t start, AVStream* video);
+ };
 diff --git a/src/export.cpp b/src/export.cpp
 index 0f01575..6ea0932 100644
 --- a/src/export.cpp

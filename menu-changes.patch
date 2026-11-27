@@ -1,3 +1,16 @@
+diff --git a/src/VirtualDub/h/AudioSource.h b/src/VirtualDub/h/AudioSource.h
+index 7ad31d1..cb4d558 100644
+--- a/src/VirtualDub/h/AudioSource.h
++++ b/src/VirtualDub/h/AudioSource.h
+@@ -39,6 +39,8 @@ public:
+ 		return (const VDWaveFormat *)src_format.get();
+ 	}
+ 	virtual void SetTargetFormat(const VDWaveFormat* format){}
++	// direct stream copy: pass compressed audio as is (if the source supports it)
++	virtual void SetDirectCopy(bool direct){}
+ 	virtual void streamAppendReinit(){}
+ };
+ 
 diff --git a/src/VirtualDub/res/VirtualDub.rc b/src/VirtualDub/res/VirtualDub.rc
 index 216c87e..d39b5ca 100644
 --- a/src/VirtualDub/res/VirtualDub.rc
@@ -18,6 +31,107 @@ index 216c87e..d39b5ca 100644
  END
  
  IDR_DUB_MENU MENU
+diff --git a/src/VirtualDub/source/Dub.cpp b/src/VirtualDub/source/Dub.cpp
+index 5272992..80b770b 100644
+--- a/src/VirtualDub/source/Dub.cpp
++++ b/src/VirtualDub/source/Dub.cpp
+@@ -1563,6 +1563,12 @@ void Dubber::Init(IVDVideoSource *const *pVideoSources, uint32 nVideoSources, Au
+ 		mAudioCompressionFormatHint.clear();
+ 	}
+ 
++	// compressed audio is passed as is only in direct stream copy mode
++	for (uint32 i = 0; i < nAudioSources; i++) {
++		if (pAudioSources[i])
++			pAudioSources[i]->SetDirectCopy(mOptions.audio.mode == DubAudioOptions::M_NONE);
++	}
++
+ 	pOutputSystem->GetInterleavingOverride(mOptions.audio);
+ 
+ 	// begin init
+diff --git a/src/VirtualDub/source/InputFilePlugin.cpp b/src/VirtualDub/source/InputFilePlugin.cpp
+index b445645..628ce47 100644
+--- a/src/VirtualDub/source/InputFilePlugin.cpp
++++ b/src/VirtualDub/source/InputFilePlugin.cpp
+@@ -1067,6 +1067,7 @@ public:
+ 	// DubSource
+ 	int _read(VDPosition lStart, uint32 lCount, void *lpBuffer, uint32 cbBuffer, uint32 *lBytesRead, uint32 *lSamplesRead);
+ 	void SetTargetFormat(const VDWaveFormat* format);
++	void SetDirectCopy(bool direct);
+ 	void streamAppendReinit();
+ 
+ 	VBRMode GetVBRMode() const { return mVBRMode; }
+@@ -1162,6 +1163,51 @@ void VDAudioSourcePlugin::streamAppendReinit() {
+ 	streamInfo.dwLength	= VDClampToUint32(mSSInfo.mInfo.mSampleCount);
+ }
+ 
++void VDAudioSourcePlugin::SetDirectCopy(bool direct) {
++	if (mpContext->max_api_version<7) return;
++
++	IVDXStreamSourceV5* xs5 = nullptr;
++	vdwithinputplugin(mpContext) {
++		xs5 = (IVDXStreamSourceV5 *)mpXS->AsInterface(IVDXStreamSourceV5::kIID);
++	}
++	if (!xs5) return;
++
++	bool isVBR;
++	const void *format;
++	vdwithinputplugin(mpContext) {
++		if (direct && !xs5->QueryStreamMode(IVDXStreamSourceV5::kStreamModeDirectCopy))
++			direct = false;
++		xs5->ApplyStreamMode(direct ? IVDXStreamSourceV5::kStreamModeDirectCopy : IVDXStreamSourceV5::kStreamModeUncompress);
++
++		IVDXStreamSourceV3 *xssv3 = (IVDXStreamSourceV3 *)mpXS->AsInterface(IVDXStreamSourceV3::kIID);
++		if (xssv3)
++			xssv3->GetStreamSourceInfoV3(mSSInfo);
++		else
++			mpXS->GetStreamSourceInfo(mSSInfo.mInfo);
++		isVBR = mpXS->IsVBR();
++		format = mpXS->GetDirectFormat();
++	}
++	if (!format)
++		return;
++
++	int len;
++	vdwithinputplugin(mpContext) {
++		len = mpXS->GetDirectFormatLen();
++	}
++	memcpy(allocFormat(len), format, len);
++
++	mSampleFirst = 0;
++	mSampleLast = mSSInfo.mInfo.mSampleCount;
++	streamInfo.dwScale = mSSInfo.mInfo.mSampleRate.mDenominator;
++	streamInfo.dwRate = mSSInfo.mInfo.mSampleRate.mNumerator;
++	streamInfo.dwLength = VDClampToUint32(mSSInfo.mInfo.mSampleCount);
++	streamInfo.dwSampleSize = ((const VDWaveFormat *)format)->mBlockSize;
++
++	mVBRMode = (mSSInfo.mFlags & VDXStreamSourceInfoV3::kFlagVariableSizeSamples) ? kVBRModeVariableFrames : isVBR ? kVBRModeTimestamped : kVBRModeNone;
++	if (mVBRMode == kVBRModeVariableFrames)
++		streamInfo.dwSampleSize = 0;
++}
++
+ void VDAudioSourcePlugin::SetTargetFormat(const VDWaveFormat* target) {
+ 	// check if SetTargetFormat implemented
+ 	if (mpContext->max_api_version<7) return;
+diff --git a/src/VirtualDub/source/project.cpp b/src/VirtualDub/source/project.cpp
+index df2f944..15ebc8c 100644
+--- a/src/VirtualDub/source/project.cpp
++++ b/src/VirtualDub/source/project.cpp
+@@ -3321,6 +3321,7 @@ void VDProject::SetAudioSource() {
+ 
+ 	if (inputAudio) {
+ 		inputAudio->streamAppendReinit();
++		inputAudio->SetDirectCopy(g_dubOpts.audio.mode==DubAudioOptions::M_NONE);
+ 		const VDWaveFormat *fmt = inputAudio->getWaveFormat();
+ 		bool convert = false;
+ 		if (g_dubOpts.audio.newChannels!=DubAudioOptions::C_NOCHANGE) convert = true;
+@@ -3401,6 +3402,7 @@ void VDProject::SetAudioSource() {
+ 
+ 	if (inputAudio2) {
+ 		inputAudio2->streamAppendReinit();
++		inputAudio2->SetDirectCopy(g_dubOpts.audio.mode==DubAudioOptions::M_NONE);
+ 		const VDWaveFormat *fmt = inputAudio2->getWaveFormat();
+ 		bool convert = false;
+ 		if (g_dubOpts.audio.newChannels!=DubAudioOptions::C_NOCHANGE) convert = true;
 diff --git a/src/VirtualDub/source/projectui.cpp b/src/VirtualDub/source/projectui.cpp
 index 649965e..8715105 100644
 --- a/src/VirtualDub/source/projectui.cpp
