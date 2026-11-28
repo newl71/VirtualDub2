@@ -415,6 +415,28 @@ index 4805503..92bc359 100644
 +	void direct_close();
  	int64_t frame_to_pts(int64_t start, AVStream* video);
  };
+diff --git a/src/FileInfo2.cpp b/src/FileInfo2.cpp
+index deb49f5..378896a 100644
+--- a/src/FileInfo2.cpp
++++ b/src/FileInfo2.cpp
+@@ -211,13 +211,15 @@ void VDFFInputFileInfoDialog::print_video()
+ 	AVCodecParameters* codecpar = pVideoStream->codecpar;
+ 
+ 	
+-	std::string codec_name(pVideoCtx->codec_descriptor->name);
++	// codec_descriptor is NULL until the decoder is opened
++	const AVCodecDescriptor* codec_desc = pVideoCtx->codec_descriptor ? pVideoCtx->codec_descriptor : avcodec_descriptor_get(pVideoCtx->codec_id);
++	std::string codec_name(codec_desc ? codec_desc->name : "N/A");
+ 	if (pVideoCtx->codec_id == AV_CODEC_ID_RAWVIDEO) {
+ 		char buf[AV_FOURCC_MAX_STRING_SIZE];
+ 		av_fourcc_make_string(buf, pVideoCtx->codec_tag);
+ 		codec_name += std::format(" '{}'", buf);
+ 	}
+-	else if (codec_name != pVideoCtx->codec->name) {
++	else if (pVideoCtx->codec && codec_name != pVideoCtx->codec->name) {
+ 		codec_name += std::format(" ({})", pVideoCtx->codec->name);
+ 	}
+ 	SetDlgItemTextA(mhdlg, IDC_VIDEO_CODECNAME, codec_name.c_str());
 diff --git a/src/export.cpp b/src/export.cpp
 index 0f01575..6ea0932 100644
 --- a/src/export.cpp
