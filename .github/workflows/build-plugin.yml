@@ -12,11 +12,11 @@ jobs:
         with:
           path: fork
 
-      - name: Checkout upstream plugin sources 1.1.7
+      - name: Checkout upstream plugin sources (1.2.0 dev, FFmpeg 9)
         uses: actions/checkout@v4
         with:
           repository: v0lt/avlib_vdplugin
-          ref: 1.1.7
+          ref: f40cc9581cda46498346195264623e6f2788be03
           path: av
           fetch-depth: 0
 
@@ -25,16 +25,16 @@ jobs:
         working-directory: av
         run: git apply --whitespace=nowarn ../fork/avlib-audio-only.patch
 
-      - name: Download FFmpeg win32 (8.1)
+      - name: Download FFmpeg win32 (9.0)
         shell: pwsh
         working-directory: av
         run: |
-          $zip = "ffmpeg-n8.1-latest-win32-gpl-shared-8.1.zip"
+          $zip = "ffmpeg-n9.0-latest-win32-gpl-shared-9.0.zip"
           curl.exe -L -o "ffmpeg\$zip" "https://github.com/defisym/FFmpeg-Builds-Win32/releases/download/latest/$zip"
           $7z = "C:\Program Files\7-Zip\7z.exe"
-          $dlls = "avcodec-62.dll","avformat-62.dll","avutil-60.dll","swresample-6.dll","swscale-9.dll"
+          $dlls = "avcodec-63.dll","avformat-63.dll","avutil-61.dll","swresample-7.dll","swscale-10.dll"
           $libs = "avcodec.lib","avformat.lib","avutil.lib","swresample.lib","swscale.lib"
-          $defs = "avcodec-62.def","avformat-62.def","avutil-60.def","swresample-6.def","swscale-9.def"
+          $defs = "avcodec-63.def","avformat-63.def","avutil-61.def","swresample-7.def","swscale-10.def"
           & $7z e "ffmpeg\$zip" -o"ffmpeg\bin_win32\" @dlls -r -aos
           & $7z e "ffmpeg\$zip" -o"ffmpeg\lib_win32\" @libs -r -aos
           & $7z e "ffmpeg\$zip" -o"ffmpeg\lib_win32\" @defs -r -aos
@@ -47,15 +47,14 @@ jobs:
         working-directory: av
         run: msbuild avlib_vdplugin.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143
 
-      - name: Collect files
+      - name: Collect plugin
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          Get-ChildItem av\_bin -Recurse -Filter avlib-1.vdplugin | Copy-Item -Destination out
-          Copy-Item av\ffmpeg\bin_win32\*.dll out
-          Get-ChildItem out | Select-Object Name, Length
+          New-Item -ItemType Directory -Force -Path out_plugin | Out-Null
+          Get-ChildItem av\_bin -Recurse -Filter avlib-1.vdplugin | Copy-Item -Destination out_plugin
+          Get-ChildItem out_plugin | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: avlib-1-x86-audioonly
-          path: out/*
+          name: avlib-1-plugin-only
+          path: out_plugin/*
